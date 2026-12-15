@@ -453,6 +453,9 @@ public:
     ggml_backend_dev_t layer_k_dev(int32_t il) const; // device of layer il's K (its buffer's once allocated, else the layer's)
     // [MU24D-NONSEQ] allow non-contiguous multi-slot batches over SJ-KVaRN per-sequence streams (LLAMA_SJ_NONSEQ=0 disables)
     bool is_sj_kvarn_nonseq_ok() const;
+    // allow non-contiguous multi-slot batches over plain/TurboQuant/SWA per-sequence FA caches (e.g. MTP drafter)
+    bool is_plain_nonseq_ok() const;
+    bool is_nonseq_ok() const { return is_sj_kvarn_nonseq_ok() || is_plain_nonseq_ok(); }
     bool is_hydra_active() const;
     // SJMTP: a shared-cell cache (Gemma 4 assistant drafter) over an SJ-KVaRN cache: the source cache, else null
     const llama_kv_cache * get_sj_src() const { return other && other->is_sj_kvarn() ? other : nullptr; }
@@ -936,6 +939,7 @@ private:
     };
 
     bool v_trans = true;  // the value tensor is transposed
+    bool flash_attn_input = false; // captured from !v_trans ctor arg before any internal v_trans override
 
     using cow_alias_fn = bool (*)(ggml_backend_buffer_t, size_t, size_t, size_t);
     using cow_detach_fn = bool (*)(ggml_backend_buffer_t, size_t, size_t);

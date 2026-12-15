@@ -466,7 +466,7 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr 
                 const uint32_t n_rs_seq    = get_mem_recr()->n_rs_seq;
                 const uint32_t n_keep_tail = std::max<uint32_t>(n_rs_seq > 0 ? n_rs_seq + 1 : 0, get_mem_recr()->tree1seq_armed_cols());
 
-                const bool allow_seq_gap = get_mem_attn()->is_hydra_active() && !unified && get_mem_attn()->is_sj_kvarn_nonseq_ok();
+                const bool allow_seq_gap = !unified && get_mem_attn()->is_nonseq_ok();
                 ubatch = balloc.split_equal(n_ubatch, !unified, n_keep_tail, rsplit.fn(),
                         rsplit.strict_fn(), rsplit.n_mixed_min(), rsplit.set_fn(), allow_seq_gap);
             }
@@ -1064,7 +1064,7 @@ static std::vector<uint32_t> llama_memory_hybrid_idx_ns(const llama_kv_cache::sl
     res.reserve(sinfos.size());
 
     for (const auto & sinfo : sinfos) {
-        res.push_back(sinfo.s1 - sinfo.s0 + 1);
+        res.push_back((uint32_t) sinfo.n_stream());
     }
 
     return res;

@@ -1455,6 +1455,11 @@ bool llm_graph_input_attn_kv::can_reuse_impl(const llm_graph_params & params) {
 
     if (self_sj_kvarn_desc && (!skip_unused || self_sj_kvarn_desc->buffer)) {
         res &= sj_kvarn_n_kv_streams == mctx->get_sj_kvarn_n_kv_streams();
+    }
+
+    if ((!sj_kvarn_streams.empty() || mctx->get_n_stream_cache() > 1) &&
+            (!skip_unused || (self_attn_mask.raw && self_attn_mask.raw->buffer) ||
+             (self_sj_kvarn_desc && self_sj_kvarn_desc->buffer))) {
         res &= sj_kvarn_streams == mctx->get_active_streams();
     }
 
@@ -2100,6 +2105,9 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
 
     if (inp_attn->self_sj_kvarn_desc) {
         res &= inp_attn->sj_kvarn_n_kv_streams == mctx->get_attn()->get_sj_kvarn_n_kv_streams();
+    }
+
+    if (!inp_attn->sj_kvarn_streams.empty() || mctx->get_attn()->get_n_stream_cache() > 1) {
         res &= inp_attn->sj_kvarn_streams == mctx->get_attn()->get_active_streams();
     }
 
@@ -5478,13 +5486,21 @@ ggml_tensor * llm_graph_context::build_attn_mha(
              int64_t   n_kv_max,
                float   kq_scale,
                  int   il) const {
+    const auto * plain_strms = plain_stream_ids;
+    plain_stream_ids = nullptr;
+
     const bool v_trans = v->nb[1] > v->nb[2];
 
     // split the batch into streams if needed
     const bool sj_has_streams = sj_kvarn_pending.body != nullptr && sj_kvarn_pending.n_kv_streams != nullptr &&
                                 !sj_kvarn_pending.n_kv_streams->empty();
     const bool sj_multi = sj_has_streams && sj_kvarn_pending.n_kv_streams->size() > 1;
-    const auto n_stream = kv_rows ? kv_rows->ne[1] : (sj_has_streams ? (int64_t) sj_kvarn_pending.n_kv_streams->size() : k->ne[3]);
+    const bool nonseq_plain = !sj_has_streams && kv_rows == nullptr &&
+            plain_strms != nullptr && !plain_strms->empty() &&
+            (int64_t) plain_strms->size() < k->ne[3];
+    const auto n_stream = kv_rows ? kv_rows->ne[1]
+            : (sj_has_streams ? (int64_t) sj_kvarn_pending.n_kv_streams->size()
+            : (nonseq_plain   ? (int64_t) plain_strms->size() : k->ne[3]));
 
     // the stream dim steps over one stream's worth of dim-2 (tokens): (ne[2]/n_stream) rows of stride nb[2].
     // q->nb[3]/n_stream only equals that for a contiguous q; nope-only MLA (glm5-next) passes a permuted
@@ -5509,6 +5525,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
 
     const bool use_flash_attn = cparams.flash_attn && kq_b == nullptr;
     GGML_ASSERT(use_flash_attn || kv_rows == nullptr);
+    GGML_ASSERT(!nonseq_plain || use_flash_attn);
     // LLAMA_LSA_BLKLIST mask: resolved by single-stream FA node or per-stream SJ-KVaRN FA nodes
     GGML_ASSERT((lsa_fa_sel == nullptr && lsa_fa_sel_streams.empty()) || kq_mask != lsa_fa_m3 ||
             (use_flash_attn && (k->ne[3] == 1 || (sj_kvarn_pending.body != nullptr && (int64_t) lsa_fa_sel_streams.size() == n_stream))));
@@ -5693,20 +5710,26 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             !llama_verify_ragged_dev_ok(ctx0, q, k, v, kq_mask, sinks, n_kv_max, kq_scale, max_bias, softcap, lsa_lse_req,
                     rag_groups, il);
         ggml_tensor * fa_node = nullptr;
-        if (rag_split) {
+        if (rag_split || nonseq_plain) {
             GGML_ASSERT(lsa_fa_sel == nullptr && lsa_spec_sel == nullptr);
             GGML_ASSERT(!tree_mask); // TREE1SEQ refuses multi-stream caches; the per-stream nodes carry no tree flag
+            GGML_ASSERT(fa_sel_rows == nullptr && "non-contiguous plain FA does not support QSA selected rows");
+            const uint32_t strm_min = nonseq_plain ? *std::min_element(plain_strms->begin(), plain_strms->end()) : 0;
+            const size_t mask_align = (kq_mask && kq_mask->type == GGML_TYPE_I32) ? sizeof(uint32_t) : 16;
             ggml_tensor * out = nullptr;
             ggml_tensor * lse_all = nullptr;
             for (int64_t s = 0; s < n_stream; ++s) {
-                const int64_t r0 = ubatch.set_first((uint32_t) s);
-                const int64_t nr = ubatch.set_rows((uint32_t) s);
-                ggml_tensor * q_s = ggml_view_4d(ctx0, q, q->ne[0], nr, q->ne[2], 1, q->nb[1], q->nb[2], q->nb[3], r0*q->nb[1]);
-                ggml_tensor * k_s = ggml_view_4d(ctx0, k, k->ne[0], k->ne[1], k->ne[2], 1, k->nb[1], k->nb[2], k->nb[3], s*k->nb[3]);
-                ggml_tensor * v_s = ggml_view_4d(ctx0, v, v->ne[0], v->ne[1], v->ne[2], 1, v->nb[1], v->nb[2], v->nb[3], s*v->nb[3]);
+                const int64_t r0 = ragged ? (int64_t) ubatch.set_first((uint32_t) s) : 0;
+                const int64_t nr = ragged ? (int64_t) ubatch.set_rows((uint32_t) s) : q->ne[1];
+                const int64_t kv_s = nonseq_plain ? (int64_t) ((*plain_strms)[s] - strm_min) : s;
+                GGML_ASSERT(kv_s >= 0 && kv_s < k->ne[3]);
+                ggml_tensor * q_s = ggml_view_4d(ctx0, q, q->ne[0], nr, q->ne[2], 1, q->nb[1], q->nb[2], q->nb[3],
+                        ragged ? r0*q->nb[1] : s*q->nb[3]);
+                ggml_tensor * k_s = ggml_view_4d(ctx0, k, k->ne[0], k->ne[1], k->ne[2], 1, k->nb[1], k->nb[2], k->nb[3], kv_s*k->nb[3]);
+                ggml_tensor * v_s = ggml_view_4d(ctx0, v, v->ne[0], v->ne[1], v->ne[2], 1, v->nb[1], v->nb[2], v->nb[3], kv_s*v->nb[3]);
                 ggml_tensor * m_s = ggml_view_4d(ctx0, kq_mask, kq_mask->ne[0], nr, kq_mask->ne[2], 1,
-                        kq_mask->nb[1], kq_mask->nb[2], kq_mask->nb[3], r0*kq_mask->nb[1]);
-                if (!ggml_is_contiguous(m_s)) {
+                        kq_mask->nb[1], kq_mask->nb[2], kq_mask->nb[3], ragged ? r0*kq_mask->nb[1] : s*kq_mask->nb[3]);
+                if (!ggml_is_contiguous(m_s) || (m_s->nb[1] % mask_align) != 0 || (m_s->view_offs % mask_align) != 0) {
                     m_s = ggml_cont(ctx0, m_s);
                 }
                 ggml_tensor * c = ggml_flash_attn_ext(ctx0, q_s, k_s, v_s, m_s, kq_scale, max_bias, softcap);
@@ -5718,10 +5741,10 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                     ggml_tensor * lse_s = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, q_s->ne[2], nr, 1);
                     ggml_format_name(lse_s, "lsa_lse-%d-s%d", il, (int) s);
                     ggml_flash_attn_ext_set_lse(c, lse_s);
-                    lse_all = lse_all ? ggml_concat(ctx0, lse_all, lse_s, 1) : lse_s;
+                    lse_all = lse_all ? ggml_concat(ctx0, lse_all, lse_s, ragged ? 1 : 2) : lse_s;
                 }
                 ggml_build_forward_expand(gf, c); // the LSE is written through src[9]: run the node before its readers
-                out = out ? ggml_concat(ctx0, out, c, 2) : c;
+                out = out ? ggml_concat(ctx0, out, c, ragged ? 2 : 3) : c;
             }
             cur = out;
             if (lsa_lse_req) {
@@ -6103,7 +6126,9 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
             inp->self_sj_kvarn_desc_full = mctx_cur->build_input_sj_kvarn_desc(ctx0, ubatch);
         }
         inp->sj_kvarn_n_kv_streams = mctx_cur->get_sj_kvarn_n_kv_streams();
-        inp->sj_kvarn_streams      = mctx_cur->get_active_streams();
+    }
+    if (mctx_cur->get_n_stream_cache() > 1) {
+        inp->sj_kvarn_streams = mctx_cur->get_active_streams();
     }
 
     // LSA probe (llama-lsa.h): one stream only; rotated-K caches stay dense. SJ-KVaRN: key/pos mode with the index
@@ -9972,6 +9997,9 @@ ggml_tensor * llm_graph_context::build_attn(
                             (long long) g, llm_graph_sj_half_enabled() ? "on" : "off");
                 }
             } else {
+                if (!is_sj_kvarn && !inp->sj_kvarn_streams.empty()) {
+                    plain_stream_ids = &inp->sj_kvarn_streams;
+                }
                 cur = build_attn_mha(q, k, v, kq_b, kq_mask, kv_rows, sinks, v_mla, lsa_n_kv_max, kq_scale, il);
             }
             ggml_tensor * lse = lsa_lse;

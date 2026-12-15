@@ -588,7 +588,7 @@ public:
     ggml_tensor * self_sj_kvarn_desc_full = nullptr; // mixed LLAMA_TSPLIT_SJKV_HEADS: full-hkv descriptor for replicated layers (nullptr unless mixed)
     // multi-stream SJ-KVaRN: attended (padded) position count per stream of the ubatch; one FA node per stream
     std::vector<uint32_t> sj_kvarn_n_kv_streams;
-    // [MU24D-NONSEQ] physical stream IDs for the active ubatch (allows non-contiguous multi-slot SJ-KVaRN batches)
+    // [MU24D-NONSEQ] physical stream IDs for the active ubatch (allows non-contiguous multi-slot batches)
     std::vector<uint32_t> sj_kvarn_streams;
     // [HYDRA] minimum stream id across the full ubatch (UINT32_MAX = derive from sj_kvarn_streams) and first stream offset
     uint32_t sj_kvarn_strm_min = UINT32_MAX;
@@ -1973,6 +1973,7 @@ struct llm_graph_context {
         int rot_group = 0; // SJKV128: un-rotate the output with this ggml_turbo_wht group (0: from the body type / 256)
         int64_t n_kv = 0; // padded KV length for SJ-KVaRN nodes whose mask width < n_kv (e.g. packed kv_rows)
     } sj_kvarn_pending;
+    mutable const std::vector<uint32_t> * plain_stream_ids = nullptr; // non-contiguous plain/SWA multi-stream FA
     // QSA prompt (LLAMA_QSA_DIRECT_LISTS): final selected-cell rows [n_sel, n_tokens] for the next flash attention node's
     // src[8], so the CUDA sparse path builds its per-tile cell lists from them instead of scanning the n_kv-wide mask
     mutable ggml_tensor * fa_sel_rows = nullptr;

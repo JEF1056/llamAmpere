@@ -104,7 +104,7 @@ llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & ba
                 // if the attention cache is unified, we can use non-sequential split;
                 // for per-stream SJ-KVaRN, keep sequential ordering while allowing seq_id gaps (e.g. {1,3})
                 const bool unified       = (mem_attn->get_n_stream() == 1);
-                const bool allow_seq_gap = !unified && mem_attn->is_sj_kvarn_nonseq_ok();
+                const bool allow_seq_gap = !unified && mem_attn->is_nonseq_ok();
 
                 // [TAG_RECURRENT_ROLLBACK_SPLITS]
                 // the trailing (1 + n_rs_seq) tokens of each seq must stay in the same ubatch

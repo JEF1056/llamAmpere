@@ -375,6 +375,7 @@ llama_kv_cache::llama_kv_cache(
                  uint32_t   idx_ring_rows_in) :
     hparams_pair128(llama_kv_cache_sj_pair128_hparams(hparams_in, sj_kvarn, filter)),
     model(model), hparams(hparams_pair128 ? *hparams_pair128 : hparams_in), v_trans(v_trans),
+    flash_attn_input(!v_trans),
     sj_kvarn(sj_kvarn), n_seq_max(n_seq_max), n_stream((unified && !sj_kvarn.enabled()) ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
     idx_ring_rows(idx_ring_rows_in),
     attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
@@ -5184,7 +5185,7 @@ llama_memory_context_ptr llama_kv_cache::init_batch(
         balloc.split_reset();
         balloc.set_split_pos_grid(sj_kvarn_split_grid); // [#197] full grid mode only
 
-        const bool allow_seq_gap = llama_hydra_active(model) && n_stream > 1 && is_sj_kvarn_nonseq_ok();
+        const bool allow_seq_gap = n_stream > 1 && is_nonseq_ok();
         std::vector<llama_ubatch> ubatches;
         while (true) {
             auto ubatch = n_stream == 1 ? balloc.split_simple(n_ubatch) : embd_all ? balloc.split_seq(n_ubatch)
@@ -9111,6 +9112,14 @@ static bool sj_nonseq_enabled() {
 
 bool llama_kv_cache::is_sj_kvarn_nonseq_ok() const {
     return sj_kvarn.enabled() && !sj_kvarn_swa && n_stream > 1 &&
+           llama_lsa_cfg().mode == llama_lsa_config::OFF && sj_nonseq_enabled();
+}
+
+bool llama_kv_cache::is_plain_nonseq_ok() const {
+    return !sj_kvarn.enabled() && get_sj_src() == nullptr &&
+           n_stream > 1 && flash_attn_input && !v_trans &&
+           !hparams.use_alibi && !hparams.is_mla() &&
+           kv_stream_runtime.runtime == nullptr &&
            llama_lsa_cfg().mode == llama_lsa_config::OFF && sj_nonseq_enabled();
 }
 

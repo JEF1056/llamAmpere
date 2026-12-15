@@ -3915,6 +3915,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     // TurboQuant/TQ K caches hold WHT-rotated K: rotate Q to match, as the dense path does
     q = build_attn_turbo_q(q, k, mctx_cur);
 
+    if (!sj && !inp->sj_kvarn_streams.empty()) {
+        plain_stream_ids = &inp->sj_kvarn_streams;
+    }
     ggml_tensor * cur = build_attn_mha(q, k, v, nullptr, mask, nullptr /* kv_rows */, nullptr, nullptr, n_sel, kq_scale, il);
     cb(cur, "kqv_out", il);
     GGML_ASSERT(fa_sel_rows == nullptr && "QSA selection rows must attach to this layer's attention node");
