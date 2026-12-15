@@ -686,6 +686,51 @@ static void test_split(testing & t) {
         t.assert_equal(1, ub.seq_idx[1]);
     });
 
+    t.test("split_equal_allow_seq_gap", [&](testing & t) {
+        auto make_gap_batch = [&](batch_builder & bb, std::initializer_list<llama_seq_id> seqs) {
+            for (llama_seq_id s : seqs) {
+                bb.add(0, {s}, false);
+                bb.add(1, {s}, true);
+            }
+        };
+
+        // allow_seq_gap = false splits {0, 2} into two serial ubatches
+        {
+            batch_builder bb(2, nullptr, 6);
+            make_gap_batch(bb, {0, 2});
+            llama_batch_allocr ba(1);
+            t.assert_true(ba.init(bb.b, vocab, false));
+
+            llama_ubatch ub0 = ba.split_equal(8, /*sequential=*/true, 0, nullptr, nullptr, 0, nullptr, /*allow_seq_gap=*/false);
+            t.assert_equal(2u, ub0.n_tokens);
+            t.assert_equal(1u, ub0.n_seqs_unq);
+            t.assert_equal(0, ub0.seq_id_unq[0]);
+
+            llama_ubatch ub1 = ba.split_equal(8, /*sequential=*/true, 0, nullptr, nullptr, 0, nullptr, /*allow_seq_gap=*/false);
+            t.assert_equal(2u, ub1.n_tokens);
+            t.assert_equal(1u, ub1.n_seqs_unq);
+            t.assert_equal(2, ub1.seq_id_unq[0]);
+        }
+
+        // allow_seq_gap = true keeps {0, 2} and {0, 2, 4} in a single ubatch in ascending order
+        for (std::initializer_list<llama_seq_id> seqs : { std::initializer_list<llama_seq_id>{0, 2},
+                                                          std::initializer_list<llama_seq_id>{0, 2, 4} }) {
+            batch_builder bb(2, nullptr, 6);
+            make_gap_batch(bb, seqs);
+            llama_batch_allocr ba(1);
+            t.assert_true(ba.init(bb.b, vocab, false));
+
+            llama_ubatch ub = ba.split_equal(8, /*sequential=*/true, 0, nullptr, nullptr, 0, nullptr, /*allow_seq_gap=*/true);
+            t.assert_equal((uint32_t) (seqs.size() * 2), ub.n_tokens);
+            t.assert_equal((uint32_t) seqs.size(), ub.n_seqs_unq);
+            size_t idx = 0;
+            for (llama_seq_id s : seqs) {
+                t.assert_equal(s, ub.seq_id_unq[idx++]);
+            }
+            t.assert_equal(0u, ba.split_equal(8, true, 0, nullptr, nullptr, 0, nullptr, true).n_tokens);
+        }
+    });
+
     t.test("split_seq_per_sequence", [&](testing & t) {
         batch_builder bb;
         for (llama_seq_id s = 0; s < 3; ++s) {
